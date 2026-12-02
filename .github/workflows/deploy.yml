@@ -1,66 +1,138 @@
-name: Front Deploy
+# name: Front Deploy
+
+# on:
+#   push:
+#     branches:
+#       - main
+#   workflow_dispatch:
+
+# jobs:
+#   deploy:
+#     runs-on: ubuntu-latest
+#     env:
+#       IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/shiftmate-front
+#       FRONT_ENV_FILE: /home/ubuntu/shiftmate-front/.env
+
+#     steps:
+#       - name: Checkout
+#         uses: actions/checkout@v4
+
+#       - name: Set up Docker Buildx
+#         uses: docker/setup-buildx-action@v3
+
+#       - name: Log in to DockerHub
+#         uses: docker/login-action@v3
+#         with:
+#           username: ${{ secrets.DOCKER_USERNAME }}
+#           password: ${{ secrets.DOCKER_PASSWORD }}
+
+#       - name: Build and push image
+#         uses: docker/build-push-action@v6
+#         with:
+#           context: .
+#           file: ./Dockerfile
+#           push: true
+#           tags: |
+#             ${{ env.IMAGE_NAME }}:latest
+#             ${{ env.IMAGE_NAME }}:${{ github.sha }}
+#           build-args: |
+#             NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }}
+#             NEXT_PUBLIC_KAKAO_CLIENT_ID=${{ secrets.NEXT_PUBLIC_KAKAO_CLIENT_ID }}
+#             NEXT_PUBLIC_GOOGLE_CLIENT_ID=${{ secrets.NEXT_PUBLIC_GOOGLE_CLIENT_ID }}
+#             NEXT_PUBLIC_OAUTH_REDIRECT_URI=${{ secrets.NEXT_PUBLIC_OAUTH_REDIRECT_URI }}
+#           platforms: linux/amd64
+
+#       - name: Deploy to server
+#         uses: appleboy/ssh-action@v1.2.0
+#         env:
+#           IMAGE_NAME: ${{ env.IMAGE_NAME }}
+#           FRONT_ENV_FILE: ${{ env.FRONT_ENV_FILE }}
+#         with:
+#           host: ${{ secrets.EC2_HOST }}
+#           username: ${{ secrets.EC2_USER }}
+#           key: ${{ secrets.EC2_SSH_KEY }}
+#           port: 22
+#           envs: IMAGE_NAME,FRONT_ENV_FILE
+#           script: |
+#             set -e
+#             # 서버 내 docker-compose.yml이 위치한 프로젝트 루트 폴더로 이동
+#             cd /home/ubuntu
+
+#             # 최신 프론트엔드 이미지를 pull 받고 docker-compose로 재시작
+#             docker compose pull frontend
+#             docker compose up -d frontend
+
+#             # 사용하지 않는 도커 이미지 정리
+#             docker image prune -af
+name: Frontend CI/CD
 
 on:
+  pull_request:
+    branches: [main]
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/jintheog/shiftmate-front
+
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    env:
-      IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/shiftmate-front
-      FRONT_ENV_FILE: /home/ubuntu/shiftmate-front/.env
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to DockerHub
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKER_USERNAME }}
-          password: ${{ secrets.DOCKER_PASSWORD }}
-
-      - name: Build and push image
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and push on main)
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: ./Dockerfile
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:latest
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          push: ${{ github.event_name != 'pull_request' }}
           build-args: |
-            NEXT_PUBLIC_API_URL=${{ secrets.NEXT_PUBLIC_API_URL }}
-            NEXT_PUBLIC_KAKAO_CLIENT_ID=${{ secrets.NEXT_PUBLIC_KAKAO_CLIENT_ID }}
-            NEXT_PUBLIC_GOOGLE_CLIENT_ID=${{ secrets.NEXT_PUBLIC_GOOGLE_CLIENT_ID }}
-            NEXT_PUBLIC_OAUTH_REDIRECT_URI=${{ secrets.NEXT_PUBLIC_OAUTH_REDIRECT_URI }}
-          platforms: linux/amd64
+            NEXT_PUBLIC_API_URL=/api
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
 
-      - name: Deploy to server
-        uses: appleboy/ssh-action@v1.2.0
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, bastion]
+    steps:
+      - name: Rolling deploy to Web servers (one at a time)
         env:
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
-          FRONT_ENV_FILE: ${{ env.FRONT_ENV_FILE }}
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          port: 22
-          envs: IMAGE_NAME,FRONT_ENV_FILE
-          script: |
-            set -e
-            # 서버 내 docker-compose.yml이 위치한 프로젝트 루트 폴더로 이동
-            cd /home/ubuntu
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          USER_NAME: ${{ github.actor }}
+          TAG: ${{ github.sha }}
+        run: |
+          set -e
+          for h in web web2; do
+            echo "=== Deploying $IMAGE:$TAG to $h ==="
+            echo "$TOKEN" | ssh $h "docker login ghcr.io -u $USER_NAME --password-stdin"
+            ssh $h "docker pull $IMAGE:$TAG"
+            ssh $h "docker rm -f shiftmate-front || true"
+            ssh $h "docker run -d --name shiftmate-front --restart always -p 127.0.0.1:3000:3000 $IMAGE:$TAG"
 
-            # 최신 프론트엔드 이미지를 pull 받고 docker-compose로 재시작
-            docker compose pull frontend
-            docker compose up -d frontend
+            echo "Waiting for $h to answer..."
+            ok=no
+            for i in $(seq 1 30); do
+              code=$(ssh $h "curl -s -o /dev/null -w '%{http_code}' http://localhost/" || true)
+              if [ "$code" = "200" ]; then ok=yes; break; fi
+              sleep 5
+            done
+            if [ "$ok" != "yes" ]; then echo "$h did not start"; exit 1; fi
 
-            # 사용하지 않는 도커 이미지 정리
-            docker image prune -af
+            echo "$h is up. Waiting 30s for the load balancer to mark it healthy..."
+            sleep 30
+          done
+          echo "Deploy finished on all Web servers."
